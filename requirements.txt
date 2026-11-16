@@ -7,3 +7,5 @@ Pillow
 plotly
 psutil
 scipy
+openpyxl
+xlrd
