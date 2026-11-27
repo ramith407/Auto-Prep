@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backend.profiler.tabular_profiler import profile_tabular_dataset
+from backend.profiler.tabular_profiler import ColumnRef, profile_tabular_dataset
 
 
 def test_basic_dataset_overview():
@@ -181,3 +181,159 @@ def test_single_observation_numeric_column_has_no_standard_deviation():
     assert stats.mean == 4
     assert stats.standard_deviation is None
     assert stats.outlier_count == 0
+
+
+def test_identifier_detection_uses_name_and_sequence_evidence_not_uniqueness_alone():
+    rows = 100
+    data = pd.DataFrame({
+        "Customer Id": [f"CUST-{i:04d}" for i in range(rows)],
+        "Index": range(1, rows + 1),
+        "First Name": [f"Name {i}" for i in range(rows)],
+        "Company": [f"Company {i}" for i in range(rows)],
+    })
+    profile = profile_tabular_dataset(data)
+    candidates = {item.column.name: item for item in profile.data_quality.identifier_candidates}
+    assert candidates["Customer Id"].candidate_type == "identifier"
+    assert candidates["Customer Id"].strength == "strong"
+    assert candidates["Customer Id"].confidence >= 0.9
+    assert any("identifier token" in evidence for evidence in candidates["Customer Id"].evidence)
+    assert candidates["Index"].candidate_type == "row_index"
+    assert candidates["Index"].sequential_integer
+    assert candidates["Index"].column.position == 1
+    assert "First Name" not in candidates
+    assert "Company" not in candidates
+
+
+def test_numeric_domain_identifier_names_use_integer_value_evidence():
+    rows = 1000
+    data = pd.DataFrame({
+        "agent": [float((index % 20) + 1) for index in range(rows)],
+        "company": [float((index % 12) + 100) for index in range(rows)],
+        "lead_time": range(rows),
+        "measurement": range(rows),
+    })
+    data.loc[::11, "agent"] = np.nan
+    data.loc[::3, "company"] = np.nan
+
+    profile = profile_tabular_dataset(data)
+    candidates = {item.column.name: item for item in profile.data_quality.identifier_candidates}
+
+    assert candidates["agent"].candidate_type == "identifier"
+    assert candidates["company"].candidate_type == "identifier"
+    assert candidates["agent"].uniqueness_ratio < 0.1
+    assert candidates["company"].uniqueness_ratio < 0.1
+    assert any("integer-like" in item for item in candidates["agent"].evidence)
+    # Identifier detection supplements the physical dtype classification.
+    assert [item.kind for item in profile.column_classifications] == [
+        "numerical", "numerical", "numerical", "numerical",
+    ]
+    assert "lead_time" not in candidates
+    assert "measurement" not in candidates
+
+
+def test_high_cardinality_numeric_measurement_is_not_identifier_by_uniqueness_alone():
+    profile = profile_tabular_dataset(pd.DataFrame({
+        "lead_time": range(1000),
+        "booking_changes": range(1000),
+    }))
+    assert profile.column_classifications[0].kind == "numerical"
+    assert profile.column_classifications[1].kind == "numerical"
+    assert profile.data_quality.identifier_candidates == []
+
+
+def test_explicit_numeric_identifier_hint_is_explainable_and_does_not_change_other_kinds():
+    data = pd.DataFrame({
+        "temperature": [10.2, 11.5, 12.0, 13.1],
+        "humidity": [30.0, 31.0, 40.0, 45.0],
+        "pressure": [1001.0, 1002.0, 1000.0, 1003.0],
+        "station_code": [101, 102, 103, 104],
+    })
+    default = profile_tabular_dataset(data)
+    assert not any(item.column.name == "station_code" for item in default.data_quality.identifier_candidates)
+
+    hinted = profile_tabular_dataset(data, identifier_column_hints=["station_code"])
+    candidates = {item.column.name: item for item in hinted.data_quality.identifier_candidates}
+    assert candidates["station_code"].candidate_type == "identifier"
+    assert any("Explicit identifier-column hint" in evidence for evidence in candidates["station_code"].evidence)
+    assert [(item.column.name, item.kind) for item in hinted.column_classifications] == [
+        ("temperature", "numerical"), ("humidity", "numerical"),
+        ("pressure", "numerical"), ("station_code", "numerical"),
+    ]
+
+
+def test_identifier_hints_support_position_refs_and_validate_duplicate_names():
+    data = pd.DataFrame([[1, 2], [2, 3]], columns=["station_code", "station_code"])
+    profile = profile_tabular_dataset(data, identifier_column_hints=[ColumnRef("station_code", 1)])
+    candidates = profile.data_quality.identifier_candidates
+    assert [(item.column.name, item.column.position) for item in candidates] == [("station_code", 1)]
+    assert profile.column_classifications[0].kind == profile.column_classifications[1].kind == "numerical"
+    with pytest.raises(ValueError, match="is duplicated"):
+        profile_tabular_dataset(data, identifier_column_hints=["station_code"])
+
+
+def test_identifier_hints_do_not_change_existing_identifier_rules_or_defaults():
+    data = pd.DataFrame({
+        "employee_code": ["E-1001", "E-1002", "E-1003"],
+        "Customer Id": ["CUST-1001", "CUST-1002", "CUST-1003"],
+        "measurement": [1.2, 2.5, 3.1],
+    })
+    default = profile_tabular_dataset(data)
+    hinted = profile_tabular_dataset(data, identifier_column_hints=["measurement"])
+    default_candidates = {item.column.name for item in default.data_quality.identifier_candidates}
+    hinted_candidates = {item.column.name for item in hinted.data_quality.identifier_candidates}
+    assert {"employee_code", "Customer Id"}.issubset(default_candidates)
+    assert default_candidates == {"employee_code", "Customer Id"}
+    assert hinted_candidates == default_candidates | {"measurement"}
+
+
+def test_string_datetime_inference_supports_day_month_year_and_ignores_missing():
+    data = pd.DataFrame({"Subscription Date": [
+        "12-06-2022", "06-12-2020", "25-09-2022", None,
+    ]})
+    before = data.copy(deep=True)
+    profile = profile_tabular_dataset(data)
+    classification = profile.column_classifications[0]
+    assert classification.kind == "datetime"
+    assert classification.datetime_inference.inferred_format == "%d-%m-%Y"
+    assert classification.datetime_inference.parse_success_ratio == 1.0
+    assert profile.missing_values.columns[0].missing_count == 1
+    pd.testing.assert_frame_equal(data, before)
+
+
+def test_invalid_or_partially_parseable_dates_do_not_become_datetime():
+    data = pd.DataFrame({"date": ["12-06-2022", "not a date", "31-11-2020", "unknown"]})
+    profile = profile_tabular_dataset(data, minimum_datetime_parse_success_ratio=0.8)
+    classification = profile.column_classifications[0]
+    assert classification.kind == "categorical"
+    assert classification.datetime_inference.parse_success_ratio == 0.25
+    assert not classification.datetime_inference.meets_threshold
+
+
+def test_ambiguous_day_month_dates_are_flagged_without_choosing_an_interpretation():
+    data = pd.DataFrame({"date": ["01-02-2024", "03-04-2024", "05-06-2024"]})
+    classification = profile_tabular_dataset(data).column_classifications[0]
+    assert classification.kind == "categorical"
+    assert classification.datetime_inference.ambiguous
+    assert classification.datetime_inference.inferred_format is None
+    assert set(classification.datetime_inference.candidate_formats) == {"%d-%m-%Y", "%m-%d-%Y"}
+
+
+def test_numeric_and_ordinary_categorical_values_are_not_inferred_as_dates():
+    data = pd.DataFrame({
+        "numeric_text": ["1", "2", "3", "4"],
+        "category": ["north", "south", "east", "west"],
+    })
+    profile = profile_tabular_dataset(data)
+    assert [item.kind for item in profile.column_classifications] == ["categorical", "categorical"]
+    assert all(item.datetime_inference.parse_success_ratio == 0 for item in profile.column_classifications)
+
+
+def test_identifier_candidates_preserve_duplicate_column_positions():
+    data = pd.DataFrame(
+        [["A-100", "B-200"], ["A-101", "B-201"], ["A-102", "B-202"]],
+        columns=["Customer Id", "Customer Id"],
+    )
+    profile = profile_tabular_dataset(data)
+    assert [(item.column.name, item.column.position) for item in profile.data_quality.identifier_candidates] == [
+        ("Customer Id", 0), ("Customer Id", 1),
+    ]

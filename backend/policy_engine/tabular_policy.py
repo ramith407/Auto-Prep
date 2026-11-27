@@ -1,9 +1,9 @@
 """Deterministic, explainable preprocessing recommendations for tabular data."""
 
 from dataclasses import dataclass, field
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
-from backend.profiler.tabular_profiler import ColumnRef, TabularProfile
+from backend.profiler.tabular_profiler import ColumnRef, TabularProfile, format_percentage
 
 
 TaskType = Literal["classification", "regression", "unspecified"]
@@ -22,6 +22,7 @@ class PolicyRecommendation:
     priority: Priority
     requires_user_approval: bool
     safe_to_automate_later: bool
+    metadata: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -57,6 +58,7 @@ def _recommendation(
     column: Optional[ColumnRef] = None,
     approval: bool = True,
     safe: bool = False,
+    metadata: Optional[dict[str, Any]] = None,
 ) -> PolicyRecommendation:
     return PolicyRecommendation(
         column_name=column.name if column else None,
@@ -67,6 +69,7 @@ def _recommendation(
         priority=priority,
         requires_user_approval=approval,
         safe_to_automate_later=safe,
+        metadata=metadata,
     )
 
 
@@ -161,6 +164,9 @@ def generate_tabular_policy(
     high_cardinality_positions = {
         item.position for item in profile.data_quality.high_cardinality_categorical_columns
     }
+    identifiers_by_position = {
+        item.column.position: item for item in profile.data_quality.identifier_candidates
+    }
 
     for classification in profile.column_classifications:
         column = classification.column
@@ -194,32 +200,53 @@ def generate_tabular_policy(
                 high_missing_percentage,
                 medium_missing_percentage,
             )
+            missing_percentage_text = format_percentage(missing.missing_percentage)
             if is_target:
                 result.column_recommendations.append(_recommendation(
                     "missing target values",
                     "Review rows with missing target values and choose task-specific handling.",
-                    f"The target has {missing.missing_percentage:.2f}% missing values; feature imputation rules should not be applied to target labels by default.",
+                    f"The target has {missing_percentage_text} missing values; feature imputation rules should not be applied to target labels by default.",
+                    priority, column=column,
+                ))
+            elif position in identifiers_by_position:
+                identifier = identifiers_by_position[position]
+                evidence = "; ".join(identifier.evidence)
+                if missing.missing_percentage >= high_missing_percentage:
+                    missing_action = (
+                        f"With {missing_percentage_text} missing values, consider excluding this identifier feature after review. "
+                        "If retained, assess whether missingness is informative or should be represented as an explicit category; "
+                        "do not impute numeric IDs as measurements."
+                    )
+                else:
+                    missing_action = (
+                        "Review whether to preserve the missing identifiers, represent missingness as an explicit category, "
+                        "or exclude this feature; do not impute numeric IDs as measurements."
+                    )
+                result.column_recommendations.append(_recommendation(
+                    "missing values in identifier-like column",
+                    missing_action,
+                    f"The profiler reports {missing_percentage_text} missing values. Identifier evidence: {evidence}",
                     priority, column=column,
                 ))
             elif classification.kind == "numerical":
                 result.column_recommendations.append(_recommendation(
                     "missing numerical values",
                     "Consider median imputation after checking the distribution and task context.",
-                    f"The profiler reports {missing.missing_percentage:.2f}% missing values; the median is a robust default for numerical features.",
+                    f"The profiler reports {missing_percentage_text} missing values; the median is a robust default for numerical features.",
                     priority, column=column, safe=True,
                 ))
             elif classification.kind == "categorical":
                 result.column_recommendations.append(_recommendation(
                     "missing categorical values",
-                    "Consider mode imputation or an explicit missing category after review.",
-                    f"The profiler reports {missing.missing_percentage:.2f}% missing values; the most frequent category is a simple baseline to evaluate.",
+                    "Consider mode imputation or an explicit 'Unknown' category after review.",
+                    f"The profiler reports {missing_percentage_text} missing values; the most frequent category is a simple baseline to evaluate.",
                     priority, column=column, safe=True,
                 ))
             else:
                 result.column_recommendations.append(_recommendation(
                     "missing values in nonstandard column",
                     "Review the column type and choose a type-appropriate missing-value strategy.",
-                    f"The profiler reports {missing.missing_percentage:.2f}% missing values in a {classification.kind} column; no generic imputation rule is assumed.",
+                    f"The profiler reports {missing_percentage_text} missing values in a {classification.kind} column; no generic imputation rule is assumed.",
                     priority, column=column,
                 ))
 
@@ -239,6 +266,44 @@ def generate_tabular_policy(
                     "The profiler's IQR rule found potential target outliers, which may be valid outcomes.",
                     "medium", column=column,
                 ))
+            continue
+
+        identifier = identifiers_by_position.get(position)
+        if identifier is not None:
+            evidence = "; ".join(identifier.evidence)
+            if identifier.candidate_type == "row_index":
+                result.column_recommendations.append(_recommendation(
+                    "possible row index",
+                    "Review whether this column only records row order; do not drop it automatically.",
+                    f"Identifier analysis marked this as a {identifier.strength} row-index candidate "
+                    f"(confidence {identifier.confidence:.2f}): {evidence}",
+                    "medium", column=column,
+                ))
+            else:
+                result.column_recommendations.append(_recommendation(
+                    "identifier-like column",
+                    "Review whether this identifier should be excluded from model features; do not encode or drop it automatically.",
+                    f"Identifier analysis marked this as a {identifier.strength} candidate "
+                    f"(confidence {identifier.confidence:.2f}): {evidence}",
+                    "medium", column=column,
+                ))
+            continue
+
+        inference = classification.datetime_inference
+        if inference is not None and inference.ambiguous:
+            candidate_text = ", ".join(inference.candidate_formats)
+            result.column_recommendations.append(_recommendation(
+                "ambiguous datetime-like column",
+                "Confirm the intended date ordering and format before converting or extracting date features.",
+                f"Multiple formats parse {inference.parse_success_ratio:.1%} of non-missing values "
+                f"with different interpretations: {candidate_text}.",
+                "medium", column=column,
+                metadata={"datetime_inference": {
+                    "ambiguous": True,
+                    "candidate_formats": list(inference.candidate_formats),
+                    "parse_success_ratio": inference.parse_success_ratio,
+                }},
+            ))
             continue
 
         if position in outlier_positions:
@@ -270,11 +335,22 @@ def generate_tabular_policy(
                 "medium", column=column,
             ))
         if classification.kind == "datetime":
+            details = "The profiler identifies this column as datetime; date parts may be useful, but no transformation is performed."
+            if inference is not None and inference.inferred_format:
+                details = (
+                    f"String datetime inference parsed {inference.parse_success_ratio:.1%} of non-missing values "
+                    f"using {inference.inferred_format!r}; date parts may be useful, but no conversion is applied."
+                )
             result.column_recommendations.append(_recommendation(
                 "datetime feature",
-                "Consider whether year, month, day, or weekday features are useful for the task.",
-                "The profiler identifies this column as datetime; date parts may be useful, but no transformation is performed.",
+                "Review parsing, then consider whether year, month, day, or weekday features are useful for the task.",
+                details,
                 "low", column=column,
+                metadata={"datetime_inference": {
+                    "ambiguous": False,
+                    "inferred_format": inference.inferred_format if inference else None,
+                    "parse_success_ratio": inference.parse_success_ratio if inference else None,
+                }},
             ))
 
     duplicate_rows = profile.overview.duplicate_rows

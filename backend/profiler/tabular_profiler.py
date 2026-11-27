@@ -3,7 +3,8 @@
 from collections import Counter
 from dataclasses import dataclass, field
 import math
-from typing import Any, Optional
+import re
+from typing import Any, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -41,6 +42,31 @@ class DatasetOverview:
 class ColumnClassification:
     column: ColumnRef
     kind: str
+    datetime_inference: Optional["DatetimeInference"] = None
+
+
+@dataclass
+class DatetimeInference:
+    """Evidence from deterministic parsing attempts on a string column."""
+
+    parse_success_ratio: float
+    inferred_format: Optional[str] = None
+    candidate_formats: list[str] = field(default_factory=list)
+    meets_threshold: bool = False
+    ambiguous: bool = False
+
+
+@dataclass
+class IdentifierCandidate:
+    """Explainable identifier or row-index signal for one column position."""
+
+    column: ColumnRef
+    candidate_type: str
+    confidence: float
+    strength: str
+    uniqueness_ratio: float
+    sequential_integer: bool
+    evidence: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -97,6 +123,7 @@ class DataQualityFlags:
     high_cardinality_categorical_columns: list[ColumnRef] = field(default_factory=list)
     columns_with_missing_values: list[ColumnRef] = field(default_factory=list)
     columns_with_potential_outliers: list[ColumnRef] = field(default_factory=list)
+    identifier_candidates: list[IdentifierCandidate] = field(default_factory=list)
     near_constant_threshold: float = 0.95
     high_cardinality_threshold: float = 0.5
     high_cardinality_min_unique: int = 50
@@ -122,6 +149,11 @@ class TabularProfile:
     categorical_statistics: list[CategoricalColumnStats]
     data_quality: DataQualityFlags
     target_analysis: Optional[TargetAnalysis] = None
+
+
+def format_percentage(value: float) -> str:
+    """Format a percentage to four significant figures without hiding small values."""
+    return f"{value:.4g}%"
 
 
 def _column_kind(series: pd.Series) -> str:
@@ -232,6 +264,146 @@ def _duplicate_row_count(data: pd.DataFrame) -> int:
         return duplicates
 
 
+_DATETIME_FORMATS = (
+    "%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y", "%d/%m/%Y",
+    "%m-%d-%Y", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S",
+    "%d-%b-%Y", "%b %d, %Y",
+)
+
+# These standalone labels commonly describe numeric reference keys rather than
+# measured quantities. Longer names such as ``booking_changes`` are not IDs.
+# The values must also be integer-like; uniqueness alone is never sufficient.
+_NUMERIC_IDENTIFIER_NAME_TOKENS = {
+    "account", "agent", "booking", "company", "employee", "property",
+    "reservation", "supplier", "transaction", "user", "vendor",
+}
+
+
+def _infer_string_datetime(
+    series: pd.Series, minimum_parse_success_ratio: float
+) -> Optional[DatetimeInference]:
+    """Try known formats without changing the source series."""
+    values = series.dropna()
+    if values.empty or not values.map(lambda value: isinstance(value, str)).all():
+        return None
+
+    attempts: list[tuple[str, pd.Series, float]] = []
+    for date_format in _DATETIME_FORMATS:
+        parsed = pd.to_datetime(values, format=date_format, errors="coerce", exact=True)
+        ratio = float(parsed.notna().sum() / len(values))
+        if ratio > 0:
+            attempts.append((date_format, parsed, ratio))
+    if not attempts:
+        return DatetimeInference(0.0)
+
+    best_ratio = max(item[2] for item in attempts)
+    best = [item for item in attempts if item[2] == best_ratio]
+    meets = best_ratio >= minimum_parse_success_ratio
+    interpretations = {
+        tuple(parsed.astype("int64").tolist())
+        for _, parsed, _ in best
+    }
+    ambiguous = meets and len(interpretations) > 1
+    return DatetimeInference(
+        parse_success_ratio=best_ratio,
+        inferred_format=best[0][0] if meets and not ambiguous else None,
+        candidate_formats=[item[0] for item in best],
+        meets_threshold=meets,
+        ambiguous=ambiguous,
+    )
+
+
+def _identifier_candidate(
+    column: ColumnRef, series: pd.Series, *, explicit_hint: bool = False
+) -> Optional[IdentifierCandidate]:
+    """Use semantic name/pattern evidence plus value shape, not uniqueness alone."""
+    non_missing = series.dropna()
+    if non_missing.empty:
+        if explicit_hint:
+            return IdentifierCandidate(
+                column, "identifier", 0.99, "strong", 0.0, False,
+                ["Explicit identifier-column hint supplied by caller; no non-missing values were available."],
+            )
+        return None
+    try:
+        unique_count = int(non_missing.nunique(dropna=True))
+    except (TypeError, ValueError):
+        unique_count = len({_value_token(value) for value in non_missing.array})
+    uniqueness = unique_count / len(non_missing)
+    tokens = re.findall(r"[a-z0-9]+", column.name.casefold())
+    id_name = bool(set(tokens) & {"id", "identifier", "uuid", "guid"})
+    index_name = "index" in tokens
+    sequential = False
+    integer_like = False
+    if is_numeric_dtype(series.dtype) and not is_bool_dtype(series.dtype):
+        numeric = pd.to_numeric(non_missing, errors="coerce").to_numpy(dtype=float)
+        if numeric.size == len(non_missing) and np.isfinite(numeric).all():
+            integer_like = bool(np.equal(numeric, np.floor(numeric)).mean() >= 0.95)
+        if integer_like and np.equal(numeric, np.floor(numeric)).all():
+            sorted_values = np.sort(numeric)
+            sequential = bool(
+                len(sorted_values) > 0
+                and np.array_equal(sorted_values, np.arange(sorted_values[0], sorted_values[0] + len(sorted_values)))
+            )
+
+    string_pattern = False
+    if non_missing.map(lambda value: isinstance(value, str)).all() and uniqueness >= 0.8:
+        string_values = non_missing.astype(str)
+        uuid_matches = string_values.str.fullmatch(
+            r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+        ).mean()
+        prefixed_id_matches = string_values.str.fullmatch(
+            r"(?i)[a-z]{1,10}[-_][0-9]{3,}"
+        ).mean()
+        string_pattern = max(float(uuid_matches), float(prefixed_id_matches)) >= 0.8
+
+    if index_name and (sequential or uniqueness >= 0.8):
+        evidence = [f"Column name contains the index token; uniqueness ratio is {uniqueness:.1%}."]
+        if sequential:
+            evidence.append("Non-missing integer values form a consecutive sequence, consistent with a row index.")
+        return IdentifierCandidate(
+            column, "row_index", 0.98 if sequential else 0.82,
+            "strong" if sequential else "possible", uniqueness, sequential, evidence,
+        )
+    numeric_identifier_name = (
+        len(tokens) == 1 and tokens[0] in _NUMERIC_IDENTIFIER_NAME_TOKENS
+    )
+    numeric_identifier = (
+        is_numeric_dtype(series.dtype)
+        and not is_bool_dtype(series.dtype)
+        and integer_like
+        and (id_name or numeric_identifier_name)
+    )
+    high_uniqueness_named_id = (
+        id_name
+        and uniqueness >= 0.8
+        and (not is_numeric_dtype(series.dtype) or integer_like)
+    )
+    if explicit_hint or high_uniqueness_named_id or string_pattern or numeric_identifier:
+        evidence = (["Explicit identifier-column hint supplied by caller."] if explicit_hint else [])
+        evidence.append(f"Uniqueness ratio is {uniqueness:.1%}.")
+        if id_name:
+            evidence.append(f"Column name contains an identifier token ({', '.join(tokens)}).")
+        if numeric_identifier_name and integer_like:
+            evidence.append(
+                f"Numeric column name contains a domain identifier term ({', '.join(tokens)}), "
+                "and non-missing values are integer-like."
+            )
+        if is_numeric_dtype(series.dtype):
+            evidence.append(
+                "At least 95% of non-missing numeric values are integer-like."
+                if integer_like else "Numeric values are not consistently integer-like."
+            )
+        if string_pattern:
+            evidence.append("Values match a repeated UUID or prefixed-numeric identifier pattern.")
+        strong = explicit_hint or uniqueness >= 0.9 or (id_name and numeric_identifier)
+        return IdentifierCandidate(
+            column, "identifier", 0.99 if explicit_hint else 0.94 if strong else 0.84,
+            "strong" if strong else "possible", uniqueness, sequential, evidence,
+        )
+    return None
+
+
 def profile_tabular_dataset(
     data: pd.DataFrame,
     target_column: Any = None,
@@ -239,6 +411,8 @@ def profile_tabular_dataset(
     near_constant_threshold: float = 0.95,
     high_cardinality_threshold: float = 0.5,
     high_cardinality_min_unique: int = 50,
+    minimum_datetime_parse_success_ratio: float = 0.8,
+    identifier_column_hints: Optional[Sequence[str | ColumnRef]] = None,
 ) -> TabularProfile:
     """Profile a DataFrame without modifying it.
 
@@ -247,6 +421,16 @@ def profile_tabular_dataset(
     cardinality when its unique-value count is at least ``high_cardinality_min_unique``
     and its unique count divided by total dataset rows exceeds the configured
     threshold. Missing values are excluded from uniqueness and frequency counts.
+
+    String columns are checked against a fixed set of common date formats.
+    ``minimum_datetime_parse_success_ratio`` is measured over non-missing
+    string values. If multiple equally successful formats produce different
+    dates, the column remains categorical and its inference is marked ambiguous.
+    Identifier candidates require semantic name or value-pattern evidence in
+    addition to uniqueness; uniqueness alone never marks an identifier.
+    ``identifier_column_hints`` lets callers explicitly identify columns by
+    unique name or positional ``ColumnRef``. Positional refs are required when
+    a hinted label is duplicated; hints are reported as candidate evidence.
 
     Duplicate labels are reported using their positional identity in
     ``ColumnRef``. Thresholds are proportions in the inclusive range [0, 1].
@@ -261,9 +445,35 @@ def profile_tabular_dataset(
             raise ValueError(f"{label} must be between 0 and 1")
     if isinstance(high_cardinality_min_unique, bool) or high_cardinality_min_unique < 1:
         raise ValueError("high_cardinality_min_unique must be at least 1")
+    if (
+        isinstance(minimum_datetime_parse_success_ratio, bool)
+        or not isinstance(minimum_datetime_parse_success_ratio, (int, float))
+        or not 0 < minimum_datetime_parse_success_ratio <= 1
+    ):
+        raise ValueError("minimum_datetime_parse_success_ratio must be in (0, 1]")
+
+    refs = [ColumnRef(str(label), position) for position, label in enumerate(data.columns)]
+    hinted_positions: set[int] = set()
+    hints = identifier_column_hints or ()
+    if isinstance(hints, (str, ColumnRef)):
+        hints = (hints,)
+    for hint in hints:
+        if isinstance(hint, ColumnRef):
+            if hint.position < 0 or hint.position >= len(refs) or refs[hint.position].name != hint.name:
+                raise ValueError(f"Identifier hint {hint!r} does not match a column position in the dataset.")
+            hinted_positions.add(hint.position)
+        else:
+            name = str(hint)
+            matches = [ref for ref in refs if ref.name == name]
+            if not matches:
+                raise ValueError(f"Identifier hint column {name!r} was not found.")
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Identifier hint column {name!r} is duplicated; use ColumnRef with a position."
+                )
+            hinted_positions.add(matches[0].position)
 
     rows, column_count = data.shape
-    refs = [ColumnRef(str(label), position) for position, label in enumerate(data.columns)]
     classifications: list[ColumnClassification] = []
     missing_stats: list[MissingValueStats] = []
     numerical_stats: list[NumericalColumnStats] = []
@@ -280,8 +490,18 @@ def profile_tabular_dataset(
     for ref in refs:
         series = data.iloc[:, ref.position]
         kind = _column_kind(series)
-        classifications.append(ColumnClassification(ref, kind))
+        inference = None
+        if kind == "categorical":
+            inference = _infer_string_datetime(series, float(minimum_datetime_parse_success_ratio))
+            if inference and inference.meets_threshold and not inference.ambiguous:
+                kind = "datetime"
+        classifications.append(ColumnClassification(ref, kind, inference))
         kind_counts[kind] += 1
+        identifier = _identifier_candidate(
+            ref, series, explicit_hint=ref.position in hinted_positions
+        )
+        if identifier:
+            quality.identifier_candidates.append(identifier)
 
         missing_count = int(series.isna().sum())
         non_missing = rows - missing_count

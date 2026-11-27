@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from backend.policy_engine.tabular_policy import generate_tabular_policy
 from backend.profiler.tabular_profiler import ColumnRef, profile_tabular_dataset
@@ -72,11 +73,160 @@ def test_near_constant_feature_is_flagged_for_evaluation():
 
 
 def test_high_cardinality_feature_gets_encoding_review():
-    data = pd.DataFrame({"identifier": [f"item-{index}" for index in range(60)]})
+    data = pd.DataFrame({"category": [f"item-{index}" for index in range(60)]})
     _, policy = _policy(data)
-    recommendation = _column_recommendation(policy, "identifier", "high-cardinality")
+    recommendation = _column_recommendation(policy, "category", "high-cardinality")
     assert "encoding" in recommendation.recommended_action.lower()
     assert "one-hot" in recommendation.recommended_action.lower()
+
+
+def test_identifier_candidate_gets_review_instead_of_encoding_recommendation():
+    data = pd.DataFrame({
+        "Customer Id": [f"CUST-{index:04d}" for index in range(60)],
+        "First Name": [f"Name {index}" for index in range(60)],
+        "Company": [f"Company {index}" for index in range(60)],
+    })
+    profile = profile_tabular_dataset(data)
+    policy = generate_tabular_policy(profile)
+    customer = _column_recommendation(policy, "Customer Id", "identifier-like")
+    assert "do not encode or drop" in customer.recommended_action
+    assert "100.0%" in customer.reason
+    assert not any(
+        item.column_name == "Customer Id" and "high-cardinality" in item.issue_detected
+        for item in policy.column_recommendations
+    )
+    assert not any(
+        item.issue_detected == "identifier-like column"
+        for item in policy.column_recommendations
+        if item.column_name in {"First Name", "Company"}
+    )
+
+
+def test_numeric_identifier_missing_values_are_not_recommended_for_imputation():
+    data = pd.DataFrame({
+        "agent": [float((index % 10) + 1) for index in range(100)],
+        "company": [101.0, 102.0, 103.0, 104.0, 105.0] + [np.nan] * 95,
+        "lead_time": [float(index) for index in range(100)],
+    })
+    data.loc[::7, "agent"] = np.nan
+    data.loc[3, "lead_time"] = np.nan
+    profile, policy = _policy(data)
+
+    candidates = {item.column.name for item in profile.data_quality.identifier_candidates}
+    assert {"agent", "company"}.issubset(candidates)
+    for name in ("agent", "company"):
+        missing = _column_recommendation(policy, name, "missing values in identifier")
+        identifier = next(
+            item for item in policy.column_recommendations
+            if item.column_name == name and item.issue_detected == "identifier-like column"
+        )
+        assert "explicit category" in missing.recommended_action.lower()
+        assert "exclud" in missing.recommended_action.lower()
+        assert "integer-like" in missing.reason.lower()
+        if name == "company":
+            assert "consider excluding" in missing.recommended_action.lower()
+        else:
+            assert "preserve" in missing.recommended_action.lower()
+        assert missing.column_position == identifier.column_position
+        assert not any(
+            item.column_name == name and item.issue_detected == "missing numerical values"
+            for item in policy.column_recommendations
+        )
+
+    # Measurements with high uniqueness still use the ordinary numerical rule.
+    lead_time_missing = _column_recommendation(policy, "lead_time", "missing numerical")
+    assert "median imputation" in lead_time_missing.recommended_action
+
+
+def test_hotel_like_recommendations_handle_ids_missingness_and_measurements():
+    rows = 1000
+    data = pd.DataFrame({
+        "agent": [float(index % 70 + 1) for index in range(rows)],
+        "company": [float(index % 30 + 100) if index < 57 else np.nan for index in range(rows)],
+        "children": [float(index % 4) for index in range(rows)],
+        "country": [f"country-{index % 25}" for index in range(rows)],
+        "adr": [100.0] * (rows - 1) + [100000.0],
+    })
+    data.loc[:136, "agent"] = np.nan  # 13.7%
+    data.loc[:3, "children"] = np.nan
+    data.loc[:3, "country"] = None
+    profile, policy = _policy(data)
+
+    for name in ("agent", "company"):
+        assert any(
+            item.column_name == name
+            and item.issue_detected == "missing values in identifier-like column"
+            for item in policy.column_recommendations
+        )
+        assert any(
+            item.column_name == name and item.issue_detected == "identifier-like column"
+            for item in policy.column_recommendations
+        )
+        assert not any(
+            item.column_name == name
+            and item.issue_detected in {"missing numerical values", "missing values in nonstandard column"}
+            for item in policy.column_recommendations
+        )
+
+    company_missing = _column_recommendation(policy, "company", "missing values in identifier")
+    assert company_missing.priority == "high"
+    assert "94.3%" in company_missing.recommended_action
+    assert "excluding this identifier feature" in company_missing.recommended_action
+    assert "do not impute numeric IDs" in company_missing.recommended_action
+
+    children_missing = _column_recommendation(policy, "children", "missing numerical")
+    assert "median imputation" in children_missing.recommended_action
+    country_missing = _column_recommendation(policy, "country", "missing categorical")
+    assert "mode imputation" in country_missing.recommended_action
+    assert "'Unknown' category" in country_missing.recommended_action
+
+    outlier = _column_recommendation(policy, "adr", "potential numerical outliers")
+    assert "evaluate" in outlier.recommended_action.lower()
+    assert "before any change" in outlier.recommended_action.lower()
+    assert "not proof" in outlier.reason.lower()
+
+
+def test_four_missing_values_in_large_dataset_are_not_rounded_to_zero_in_reason():
+    rows = 119390
+    values = np.arange(rows, dtype=float)
+    values[:4] = np.nan
+    profile, policy = _policy(pd.DataFrame({"children": values}))
+    missing = _column_recommendation(policy, "children", "missing numerical")
+    assert profile.missing_values.columns[0].missing_percentage == pytest.approx(100 * 4 / rows)
+    assert "0.00335%" in missing.reason
+
+
+def test_row_index_gets_a_distinct_review_recommendation():
+    profile = profile_tabular_dataset(pd.DataFrame({"Index": range(1, 61)}))
+    policy = generate_tabular_policy(profile)
+    recommendation = _column_recommendation(policy, "Index", "row index")
+    assert "row order" in recommendation.recommended_action
+    assert "consecutive sequence" in recommendation.reason
+
+
+def test_inferred_date_and_ambiguous_date_get_explanatory_recommendations():
+    clear = pd.DataFrame({"Subscription Date": ["12-06-2022", "25-09-2022", "06-12-2020"]})
+    _, clear_policy = _policy(clear)
+    date_rec = _column_recommendation(clear_policy, "Subscription Date", "datetime feature")
+    assert "%d-%m-%Y" in date_rec.reason
+    assert "100.0%" in date_rec.reason
+
+    ambiguous = pd.DataFrame({"date": ["01-02-2024", "03-04-2024", "05-06-2024"]})
+    _, ambiguous_policy = _policy(ambiguous)
+    ambiguity_rec = _column_recommendation(ambiguous_policy, "date", "ambiguous datetime")
+    assert "%d-%m-%Y" in ambiguity_rec.reason
+    assert "%m-%d-%Y" in ambiguity_rec.reason
+    assert "Confirm" in ambiguity_rec.recommended_action
+
+
+def test_identifier_target_remains_protected_from_feature_recommendations():
+    data = pd.DataFrame({
+        "Customer Id": [f"CUST-{index:04d}" for index in range(60)],
+        "feature": range(60),
+    })
+    profile = profile_tabular_dataset(data, target_column="Customer Id")
+    policy = generate_tabular_policy(profile, target_column="Customer Id")
+    assert not any(item.column_position == 0 for item in policy.column_recommendations)
 
 
 def test_duplicate_rows_get_dataset_level_review():
