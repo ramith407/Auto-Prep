@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from hashlib import sha256
 import json
+
+import pandas as pd
 
 import streamlit as st
 
@@ -29,6 +32,17 @@ from dashboard.components.image_upload import (
     processed_png_filename,
 )
 from dashboard.image_workflow import execute_image_workflow
+from dashboard.image_batch_workflow import (
+    DEFAULT_MAX_BATCH_ENCODED_BYTES,
+    DEFAULT_MAX_BATCH_IMAGES,
+    process_image_batch,
+    sync_image_batch_selection,
+    sync_image_batch_signature,
+)
+from dashboard.image_batch_export import (
+    DEFAULT_MAX_BATCH_ZIP_BYTES,
+    build_image_batch_zip,
+)
 from dashboard.state import (
     analysis_token,
     reset_image_analysis,
@@ -67,6 +81,27 @@ def _signature(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
+def _batch_upload_identity(uploads) -> tuple[tuple[str, str], ...] | None:
+    """Hash uploaded content in chunks without changing stream positions."""
+    if not uploads:
+        return None
+    identity = []
+    for upload in uploads:
+        stream_hash = sha256()
+        original_position = upload.tell()
+        try:
+            upload.seek(0)
+            while True:
+                chunk = upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                stream_hash.update(chunk)
+        finally:
+            upload.seek(original_position)
+        identity.append((str(upload.name), stream_hash.hexdigest()))
+    return tuple(identity)
+
+
 def _show_execution_status(result: ImagePreprocessingResult) -> None:
     if result.status == "success":
         st.success("Approved preprocessing operations completed.")
@@ -90,6 +125,7 @@ def _show_execution_status(result: ImagePreprocessingResult) -> None:
 def run_image_app() -> None:
     """Render upload, profile, recommendations, approval, execution and impact."""
     st.header("2D Image Preprocessing")
+    _run_batch_section()
     st.caption("A separate PNG/JPEG workflow. Review the profile and recommendations before explicitly approving execution.")
     uploaded = st.file_uploader(
         "Upload one PNG, JPG, or JPEG image", type=["png", "jpg", "jpeg"],
@@ -209,3 +245,138 @@ def run_image_app() -> None:
             "Download processed PNG", data=png_bytes, file_name=filename,
             mime="image/png", key=f"image_download_{widget_token}",
         )
+
+
+def _run_batch_section() -> None:
+    """Offer one-time operation approval for an explicitly selected image batch."""
+    with st.expander("Batch processing · reusable policy for multiple images", expanded=False):
+        st.caption(
+            "Choose image files and approve operation types once for this batch. "
+            "Each image still gets its own profile and recommendations; anything outside the selected policy is held for review."
+        )
+        uploads = st.file_uploader(
+            "Select multiple PNG, JPG, or JPEG images", type=["png", "jpg", "jpeg"],
+            accept_multiple_files=True, key="image_batch_upload",
+        )
+        identity = _batch_upload_identity(uploads)
+        generation = sync_image_batch_selection(st.session_state, identity)
+        if not uploads:
+            st.info("Select multiple images to configure a batch.")
+            return
+        token = analysis_token((identity, generation))
+        config, notes = image_policy_controls(f"batch_{token}")
+        for note in notes:
+            st.info(note)
+        supported = ["clahe", "intensity_normalization", "denoising", "resizing", "grayscale_conversion"]
+        approved_operations = st.multiselect(
+            "Approve these operation types for this batch",
+            supported,
+            key=f"image_batch_operations_{token}",
+            help="This is an explicit, batch-scoped allowlist. Only operations recommended for an individual image can run.",
+        )
+        limit_columns = st.columns(3)
+        max_images = int(limit_columns[0].number_input(
+            "Maximum images", min_value=1, max_value=1000, value=DEFAULT_MAX_BATCH_IMAGES,
+            step=1, key=f"image_batch_limit_count_{token}",
+        ))
+        max_upload_mib = int(limit_columns[1].number_input(
+            "Maximum total upload (MiB)", min_value=1, max_value=1024,
+            value=DEFAULT_MAX_BATCH_ENCODED_BYTES // (1024 * 1024), step=16,
+            key=f"image_batch_limit_upload_{token}",
+        ))
+        max_zip_mib = int(limit_columns[2].number_input(
+            "Maximum ZIP output (MiB)", min_value=1, max_value=1024,
+            value=DEFAULT_MAX_BATCH_ZIP_BYTES // (1024 * 1024), step=16,
+            key=f"image_batch_limit_zip_{token}",
+        ))
+        batch_signature = _signature((
+            identity, asdict(config), approved_operations, max_images, max_upload_mib, max_zip_mib,
+        ))
+        sync_image_batch_signature(st.session_state, batch_signature)
+        st.warning(
+            "Review the chosen operations and limits before running. A selected operation may affect each image where the policy recommends it. "
+            f"Defaults: {DEFAULT_MAX_BATCH_IMAGES} images, "
+            f"{DEFAULT_MAX_BATCH_ENCODED_BYTES // (1024 * 1024)} MiB encoded upload, "
+            f"{DEFAULT_MAX_BATCH_ZIP_BYTES // (1024 * 1024)} MiB ZIP."
+        )
+        if st.button("Run batch policy", type="primary", key=f"image_batch_run_{token}"):
+            try:
+                with st.spinner(f"Profiling and processing {len(uploads)} images..."):
+                    st.session_state["image_batch_result"] = process_image_batch(
+                        [(item.name, item) for item in uploads],
+                        policy_config=config,
+                        approved_operations=approved_operations,
+                        max_images=max_images,
+                        max_total_encoded_bytes=max_upload_mib * 1024 * 1024,
+                    )
+                    st.session_state.pop("image_batch_export_result", None)
+            except Exception as error:
+                st.error(f"Batch could not be started: {error}")
+        result = st.session_state.get("image_batch_result")
+        if result is None:
+            return
+        st.write(
+            f"Batch contains {result.total} image(s): {result.succeeded} completed with transformations "
+            f"({result.processed_with_review} also have recommendations for review), "
+            f"{result.needs_review} need review before processing, "
+            f"{result.partial_failure} partial failure(s), {result.failed} failed, "
+            f"{result.no_operations_executed} with no executed operations. "
+            f"Encoded upload total: {result.encoded_upload_bytes:,} bytes."
+        )
+        rows = []
+        for item in result.items:
+            counts = item.preprocessing_result.operation_counts if item.preprocessing_result else {}
+            rows.append({
+                "Image": item.filename,
+                "Status": item.status,
+                "Recommended": len(item.policy_result.recommendations) if item.policy_result else 0,
+                "Executed": counts.get("executed", 0),
+                "Review reasons": "; ".join(item.review_reasons),
+                "Error": item.error or "",
+                "Impact error": item.impact_error or "",
+                "Export": item.export_status,
+                "Export error": item.export_error or "",
+            })
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        review_items = [item for item in result.items if item.status == "needs_review"]
+        if review_items:
+            with st.expander("Review queue", expanded=True):
+                for item in review_items:
+                    st.markdown(f"**{item.filename}**")
+                    for reason in item.review_reasons:
+                        st.write(f"- {reason}")
+                    if item.policy_result:
+                        st.dataframe(pd.DataFrame([
+                            {"Operation": rec.operation, "Risk": rec.risk_level,
+                             "Explanation": rec.explanation,
+                             "Additional configuration": "; ".join(rec.additional_configuration_needed)}
+                            for rec in item.policy_result.recommendations
+                        ]), hide_index=True, width="stretch")
+        if "image_batch_export_result" not in st.session_state:
+            try:
+                st.session_state["image_batch_export_result"] = build_image_batch_zip(
+                    result.items, max_zip_bytes=max_zip_mib * 1024 * 1024,
+                )
+            except Exception as error:
+                st.error(f"Could not build the batch ZIP: {type(error).__name__}: {error}")
+                return
+        export = st.session_state["image_batch_export_result"]
+        st.markdown("**ZIP export summary**")
+        st.write(f"Included: {len(export.included)} · Excluded: {len(export.excluded)} · Export failures: {len(export.failures)}")
+        if export.included:
+            st.dataframe(pd.DataFrame(export.included), hide_index=True, width="stretch")
+        if export.excluded:
+            st.dataframe(pd.DataFrame(export.excluded), hide_index=True, width="stretch")
+        if export.failures:
+            st.error("Some images could not be encoded or added to the ZIP.")
+            st.dataframe(pd.DataFrame(export.failures), hide_index=True, width="stretch")
+        if export.archive_error:
+            st.error(f"ZIP archive creation failed: {export.archive_error}")
+        if export.archive_bytes is not None:
+            st.download_button(
+                "Download processed batch as ZIP", data=export.archive_bytes,
+                file_name="autoprep_processed_images.zip", mime="application/zip",
+                key=f"image_batch_download_{token}",
+            )
+        else:
+            st.info("No successfully processed images are available to export.")

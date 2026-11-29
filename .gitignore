@@ -13,3 +13,9 @@ datasets/processed/*
 
 experiments/results/*
 !experiments/results/.gitkeep
+
+# Benchmark outputs
+benchmark_results/
+
+# Local test datasets
+datasets/test/hotels.csv
