@@ -143,6 +143,7 @@ class BenchmarkRun:
     traditional_transformations: list[Any] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    operation_counts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -363,11 +364,19 @@ def _measurement_from_impact(
     # the dimensionality, missingness and duplicate comparisons refer to the
     # same valid-target rows for each approach.
     if baseline_result is None:
-        transformation_count = impact.dataset_impact.transformations_executed
-        summary = dict(impact.transformation_summary)
         duration = impact.processing_duration_seconds
         output_frame = processed
         evaluation_result = impact.baseline_comparison.autoprep if impact.baseline_comparison else impact.ml_evaluation
+        # The runner passes a processed DataFrame into impact reporting, so its
+        # dataset snapshot has no transformation records. Count only records
+        # emitted by the training-fitted AutoPrep evaluation path.
+        executed_transformations = (
+            evaluation_result.transformation_metadata if evaluation_result is not None else []
+        )
+        transformation_count = len(executed_transformations)
+        summary: dict[str, int] = {}
+        for record in executed_transformations:
+            summary[record.operation] = summary.get(record.operation, 0) + 1
     else:
         transformation_count = len(baseline_result.transformation_history)
         summary = {}
@@ -427,6 +436,26 @@ def _measurement_from_impact(
         total_pipeline_duration_seconds=total_pipeline,
         total_pipeline_including_shared_load_seconds=total_pipeline + dataset_load_duration,
     )
+
+
+def _operation_counts(
+    decisions: list[RecommendationDecision],
+    executed_transformations: list[Any],
+    preprocessing_skipped: int = 0,
+) -> dict[str, int]:
+    """Summarize recommendations and execution outcomes without conflating them."""
+    return {
+        "recommended": len(decisions),
+        "approved": sum(
+            decision.operation is not None and decision.operation.approved
+            for decision in decisions
+        ),
+        "executed": len(executed_transformations),
+        "skipped": sum(decision.status == "skipped" for decision in decisions),
+        "rejected": sum(decision.status == "rejected" for decision in decisions),
+        "failed": sum(decision.status == "failed" for decision in decisions),
+        "preprocessing_skipped": preprocessing_skipped,
+    }
 
 
 def run_benchmark(
@@ -491,6 +520,7 @@ def run_benchmark(
         run_errors: list[str] = []
         run_warnings: list[str] = []
         decisions: list[RecommendationDecision] = []
+        train_result = None
         try:
             train_indices, test_indices, valid_rows, split_warnings = _matching_split(
                 data, target_position, task_type, test_size, seed,
@@ -635,6 +665,11 @@ def run_benchmark(
                 autoprep_transformations=comparison.autoprep.transformation_metadata,
                 traditional_transformations=(baseline_detail.transformation_history if baseline_detail else []),
                 warnings=run_warnings, errors=run_errors,
+                operation_counts=_operation_counts(
+                    decisions,
+                    comparison.autoprep.transformation_metadata,
+                    len(train_result.skipped_transformations),
+                ),
             ))
         except Exception as error:
             run_errors.append(str(error))
@@ -650,7 +685,12 @@ def run_benchmark(
             all_runs.append(BenchmarkRun(run_number, seed, [], [],
                 ApproachMeasurement(**{**asdict(failed), "name": "traditional"}),
                 ApproachMeasurement(**{**asdict(failed), "name": "autoprep"}),
-                decisions, {}, warnings=run_warnings, errors=run_errors))
+                decisions, {}, warnings=run_warnings, errors=run_errors,
+                operation_counts=_operation_counts(
+                    decisions,
+                    train_result.executed_transformations if train_result is not None else [],
+                    len(train_result.skipped_transformations) if train_result is not None else 0,
+                )))
 
     aggregate = _aggregate(all_runs)
     report = BenchmarkReport(
@@ -767,6 +807,13 @@ def _write_csv(report: BenchmarkReport, path: Path) -> None:
                 "duplicate_rows_after": measurement.duplicate_rows_after,
                 "transformation_count": measurement.transformation_count,
                 "transformation_summary": json.dumps(measurement.transformation_summary),
+                "recommended_operation_count": run.operation_counts.get("recommended", 0),
+                "approved_operation_count": run.operation_counts.get("approved", 0),
+                "executed_operation_count": run.operation_counts.get("executed", 0),
+                "skipped_operation_count": run.operation_counts.get("skipped", 0),
+                "rejected_operation_count": run.operation_counts.get("rejected", 0),
+                "failed_operation_count": run.operation_counts.get("failed", 0),
+                "preprocessing_skipped_operation_count": run.operation_counts.get("preprocessing_skipped", 0),
                 "memory_usage_bytes": json.dumps(measurement.memory_usage_bytes),
                 **measurement.metrics,
                 "error": measurement.error,

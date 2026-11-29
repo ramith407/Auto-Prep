@@ -199,6 +199,74 @@ def test_arbitrary_exclusions_and_suspected_leakage_metadata_are_reported(tmp_pa
     assert saved["configuration"]["leakage_check_status"] == "passed"
 
 
+def test_benchmark_counts_only_executed_autoprep_transformations_and_replays_on_test(
+    tmp_path, monkeypatch,
+):
+    from backend.impact_measurement import tabular_impact
+
+    n = np.arange(120)
+    frame = pd.DataFrame({
+        "amount": n.astype(float) + 0.5,
+        "channel": np.where(n % 3 == 0, "web", np.where(n % 3 == 1, "store", "phone")),
+        "target": np.where(n % 2, "yes", "no"),
+    })
+    frame.loc[::6, "amount"] = np.nan
+    frame.loc[::7, "channel"] = None
+    source = tmp_path / "two-approved-operations.csv"
+    frame.to_csv(source, index=False)
+
+    replayed = []
+    original_replay = tabular_impact.apply_fitted_transformations
+
+    def capture_replay(test_features, transformations):
+        output = original_replay(test_features, transformations)
+        replayed.append((test_features.copy(), list(transformations), output.copy()))
+        return output
+
+    monkeypatch.setattr(tabular_impact, "apply_fitted_transformations", capture_replay)
+    report = run_benchmark(
+        source, "target", "classification", number_of_runs=1,
+        random_seed=17, report_directory=tmp_path / "reports",
+    )
+    run = report.runs[0]
+
+    assert run.autoprep.status == run.traditional.status == "success"
+    assert run.autoprep.missing_values_after < run.autoprep.missing_values_before
+    assert run.autoprep.transformation_count == 2
+    assert run.autoprep.transformation_summary == {
+        "median_imputation": 1,
+        "mode_imputation": 1,
+    }
+    assert [(item.operation, item.column_name) for item in run.autoprep_transformations] == [
+        ("median_imputation", "amount"),
+        ("mode_imputation", "channel"),
+    ]
+
+    fitted = {item.column_name: item.fitted_parameters["fill_value"]
+              for item in run.autoprep_transformations}
+    train = frame.iloc[run.train_indices]
+    assert fitted["amount"] == train["amount"].median()
+    assert fitted["channel"] == train["channel"].mode().iloc[0]
+    assert len(replayed) == 1
+    test_input, replay_records, test_output = replayed[0]
+    assert [(item.operation, item.column_name) for item in replay_records] == [
+        ("median_imputation", "amount"),
+        ("mode_imputation", "channel"),
+    ]
+    assert test_input["amount"].isna().any()
+    assert test_input["channel"].isna().any()
+    assert test_output[["amount", "channel"]].isna().sum().sum() == 0
+
+    assert run.operation_counts["recommended"] == len(run.recommendation_decisions)
+    assert run.operation_counts["approved"] == 2
+    assert run.operation_counts["executed"] == 2
+    assert run.operation_counts["preprocessing_skipped"] == 0
+    payload = json.loads(Path(report.json_report_path).read_text(encoding="utf-8"))
+    assert payload["runs"][0]["operation_counts"]["executed"] == 2
+    csv = pd.read_csv(report.csv_report_path)
+    assert set(csv["executed_operation_count"]) == {2}
+
+
 @pytest.mark.parametrize("suspected, expected", [
     ((), "not assessed"),
     (("review_me",), "failed"),

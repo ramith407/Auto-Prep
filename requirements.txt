@@ -9,3 +9,4 @@ psutil
 scipy
 openpyxl
 xlrd
+feature-engine==1.9.4
