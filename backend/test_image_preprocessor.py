@@ -157,6 +157,7 @@ def test_denoising_rgb_and_rgba_preserves_alpha():
 
 
 @pytest.mark.parametrize("params", [
+    {"method": "median_filter", "kernel_size": 3},
     {"method": "median", "kernel_size": 2},
     {"method": "gaussian", "kernel_size": 3},
     {"method": "gaussian", "kernel_size": [2, 3], "sigma": 1},

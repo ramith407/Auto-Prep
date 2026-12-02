@@ -11,7 +11,9 @@ import pandas as pd
 import streamlit as st
 
 from backend.data_loader.image_loader import load_image
-from backend.policy_engine.image_policy import ImagePolicyConfig, generate_image_policy
+from backend.policy_engine.image_policy import (
+    ImagePolicyConfig, evaluate_image_workflow_policy, generate_image_policy,
+)
 from backend.preprocessing.image_preprocessor import ImagePreprocessingResult
 from backend.profiler.image_profiler import ImageProfilerConfig, profile_image
 from dashboard.components.image_comparison import display_image_comparison
@@ -31,7 +33,13 @@ from dashboard.components.image_upload import (
     image_file_identity,
     processed_png_filename,
 )
-from dashboard.image_workflow import execute_image_workflow
+from dashboard.image_workflow import execute_image_workflow, profile_preprocessed_image
+from dashboard.components.image_workflow_requirements import (
+    display_requirement_checks,
+    sync_image_task_approval_signature,
+    sync_image_workflow_requirements,
+    workflow_requirement_controls,
+)
 from dashboard.image_batch_workflow import (
     DEFAULT_MAX_BATCH_ENCODED_BYTES,
     DEFAULT_MAX_BATCH_IMAGES,
@@ -168,6 +176,7 @@ def run_image_app() -> None:
         try:
             with st.spinner("Calculating image profile..."):
                 st.session_state["image_state_profile"] = profile_image(load_result, config=profile_config)
+                st.session_state["image_state_profile_config"] = profile_config
         except Exception as error:
             st.error(f"Image profiling failed: {error}")
             return
@@ -177,6 +186,71 @@ def run_image_app() -> None:
         st.info("Choose Profile image to calculate the image statistics and quality indicators.")
         return
     display_image_profile(profile)
+
+    task_requirements, raw_requirements_signature, requirement_errors = workflow_requirement_controls(widget_token)
+    task_signature = _signature((st.session_state.get("image_state_profile_signature"), raw_requirements_signature))
+    sync_image_workflow_requirements(st.session_state, task_signature)
+    for error in requirement_errors:
+        st.error(error)
+    if st.button("Evaluate workflow requirements", key=f"image_task_evaluate_{widget_token}", disabled=bool(requirement_errors)):
+        try:
+            with st.spinner("Comparing the stored profile with workflow requirements..."):
+                st.session_state["image_state_task_policy"] = evaluate_image_workflow_policy(profile, task_requirements)
+            st.session_state["image_state_task_policy_signature"] = task_signature
+        except Exception as error:
+            st.error(f"Task-aware policy evaluation failed: {error}")
+
+    task_policy = st.session_state.get("image_state_task_policy")
+    if task_policy is not None and st.session_state.get("image_state_task_policy_signature") == task_signature:
+        st.subheader("Task-aware policy evaluation")
+        display_requirement_checks(task_policy)
+        task_decisions = display_image_recommendations(task_policy, widget_token=f"task_{widget_token}")
+        task_decisions_signature = decision_signature(task_policy, task_decisions)
+        sync_image_task_approval_signature(st.session_state, task_decisions_signature)
+        task_approved_ids = approved_image_recommendation_ids(task_policy, task_decisions)
+        st.caption(f"{len(task_approved_ids)} task-aware recommendation(s) explicitly approved.")
+        if st.button("Execute approved task-aware recommendations", type="primary", key=f"image_task_execute_{widget_token}"):
+            effective_task_policy = policy_with_decisions(task_policy, task_decisions)
+            try:
+                with st.spinner("Executing explicitly approved task-aware operations..."):
+                    task_bundle = execute_image_workflow(
+                        load_result, effective_task_policy, task_approved_ids, execute_requested=True,
+                    )
+                if task_bundle is not None:
+                    st.session_state["image_state_task_effective_policy"] = effective_task_policy
+                    st.session_state["image_state_task_preprocessing_result"] = task_bundle.preprocessing_result
+                    st.session_state["image_state_task_impact_result"] = task_bundle.impact_result
+                    st.session_state["image_state_task_processing_duration_seconds"] = task_bundle.processing_duration_seconds
+                    st.session_state["image_state_task_post_profile"] = profile_preprocessed_image(
+                        load_result, task_bundle.preprocessing_result,
+                        st.session_state.get("image_state_profile_config"),
+                    )
+            except Exception as error:
+                st.error(f"Task-aware preprocessing could not be completed: {error}")
+
+        task_result: ImagePreprocessingResult | None = st.session_state.get("image_state_task_preprocessing_result")
+        if task_result is not None:
+            st.markdown("**Task-aware execution result**")
+            _show_execution_status(task_result)
+            display_image_comparison(load_result, task_result)
+            task_impact = st.session_state.get("image_state_task_impact_result")
+            if task_impact is not None:
+                display_image_impact(task_impact)
+            post_profile = st.session_state.get("image_state_task_post_profile")
+            if post_profile is not None:
+                st.markdown("**Postprocessing workflow requirement check**")
+                post_policy = evaluate_image_workflow_policy(post_profile, task_requirements)
+                display_requirement_checks(post_policy)
+            try:
+                task_png = encode_processed_png(task_result.image)
+            except ValueError as error:
+                st.info(f"Task-aware PNG download unavailable: {error}")
+            else:
+                st.download_button(
+                    "Download task-aware processed PNG", data=task_png,
+                    file_name=processed_png_filename(load_result.metadata.filename if load_result.metadata else None),
+                    mime="image/png", key=f"image_task_download_{widget_token}",
+                )
 
     st.subheader("Policy recommendations")
     policy_config, config_notes = image_policy_controls(widget_token)

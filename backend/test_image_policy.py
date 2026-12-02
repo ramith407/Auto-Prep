@@ -7,10 +7,11 @@ import pytest
 
 from backend.data_loader.image_loader import ImageLoadResult, ImageMetadata
 from backend.policy_engine.image_policy import ImagePolicyConfig, generate_image_policy
+from backend.preprocessing.image_preprocessor import preprocess_image
 from backend.profiler.image_profiler import ImageProfilerConfig, profile_image
 
 
-def make_profile(array):
+def make_load_result(array):
     height, width = array.shape[:2]
     channels = 1 if array.ndim == 2 else array.shape[2]
     mode = "L" if array.ndim == 2 else ("RGBA" if channels == 4 else "RGB")
@@ -20,7 +21,11 @@ def make_profile(array):
                                channels, str(array.dtype), array.dtype.itemsize * 8,
                                array.nbytes, mode.lower()),
     )
-    return profile_image(result)
+    return result
+
+
+def make_profile(array):
+    return profile_image(make_load_result(array))
 
 
 def by_operation(result):
@@ -104,14 +109,166 @@ def test_denoising_needs_explicit_caller_noise_assessment_not_entropy_or_sharpne
     assert "denoising" not in by_operation(generate_image_policy(profile))
     rec = by_operation(generate_image_policy(profile, ImagePolicyConfig(
         noise_assessment="Visual inspection by operator suggests sensor noise.",
-        denoising_method="median_filter", denoising_parameters={"kernel_size": 3},
+        denoising_method="median", denoising_parameters={"kernel_size": 3},
     )))["denoising"]
     assert rec.supporting_evidence == {
         "source": "caller_supplied_noise_assessment",
         "assessment": "Visual inspection by operator suggests sensor noise.",
     }
-    assert rec.suggested_parameters == {"method": "median_filter", "kernel_size": 3}
+    assert rec.suggested_parameters == {"method": "median", "kernel_size": 3}
     assert "meaningful edges" in rec.explanation
+
+
+def trace_for(result, operation):
+    return next(item for item in result.decision_trace if item.operation == operation)
+
+
+def test_valid_gaussian_policy_recommendation_matches_preprocessor_contract():
+    profile = make_profile(np.tile(np.arange(256, dtype=np.uint8), (8, 1)))
+    result = generate_image_policy(profile, ImagePolicyConfig(
+        noise_assessment="caller inspected the image",
+        denoising_method="gaussian",
+        denoising_parameters={"kernel_size": [3, 5], "sigma": 1.25},
+    ))
+    recommendation = by_operation(result)["denoising"]
+    assert recommendation.suggested_parameters == {
+        "method": "gaussian", "kernel_size": [3, 5], "sigma": 1.25,
+    }
+    assert recommendation.additional_configuration_needed == []
+    assert trace_for(result, "denoising").status == "recommendation_generated"
+
+
+@pytest.mark.parametrize("method", ["median_filter", "box", "Gaussian"])
+def test_unsupported_denoising_methods_rejected_with_invalid_trace(method):
+    profile = make_profile(np.zeros((8, 8), dtype=np.uint8))
+    with pytest.raises(ValueError) as exc_info:
+        generate_image_policy(profile, ImagePolicyConfig(
+            noise_assessment="caller assessment", denoising_method=method,
+        ))
+    trace, = exc_info.value.decision_trace
+    assert trace.operation == "denoising"
+    assert trace.status == "invalid_configuration"
+
+
+def test_missing_gaussian_sigma_and_kernel_are_listed_without_incomplete_recommendation():
+    profile = make_profile(np.zeros((8, 8), dtype=np.uint8))
+    result = generate_image_policy(profile, ImagePolicyConfig(
+        noise_assessment="caller assessment", denoising_method="gaussian",
+        denoising_parameters={"kernel_size": 3},
+    ))
+    assert "denoising" not in by_operation(result)
+    trace = trace_for(result, "denoising")
+    assert trace.status == "caller_configuration_missing"
+    assert trace.configuration_missing == ["denoising_parameters.sigma"]
+
+    missing_both = generate_image_policy(profile, ImagePolicyConfig(
+        noise_assessment="caller assessment", denoising_method="gaussian",
+    ))
+    assert trace_for(missing_both, "denoising").configuration_missing == [
+        "denoising_parameters.kernel_size", "denoising_parameters.sigma",
+    ]
+
+
+@pytest.mark.parametrize("params", [
+    {"kernel_size": 2, "sigma": 1.0},
+    {"kernel_size": [3, 2], "sigma": 1.0},
+    {"kernel_size": 3, "sigma": -0.1},
+    {"kernel_size": 3, "sigma": float("nan")},
+    {"kernel_size": 3, "sigma": True},
+    {"kernel_size": 3, "sigma": 1.0, "extra": 1},
+])
+def test_invalid_gaussian_parameters_rejected_before_recommendation(params):
+    with pytest.raises(ValueError) as exc_info:
+        generate_image_policy(make_profile(np.zeros((8, 8), dtype=np.uint8)), ImagePolicyConfig(
+            noise_assessment="caller assessment", denoising_method="gaussian",
+            denoising_parameters=params,
+        ))
+    assert exc_info.value.decision_trace[0].status == "invalid_configuration"
+
+
+def test_valid_median_configuration_and_invalid_or_missing_median_parameters():
+    profile = make_profile(np.tile(np.arange(256, dtype=np.uint8), (8, 1)))
+    result = generate_image_policy(profile, ImagePolicyConfig(
+        noise_assessment="caller assessment", denoising_method="median",
+        denoising_parameters={"kernel_size": 3},
+    ))
+    assert by_operation(result)["denoising"].suggested_parameters == {
+        "method": "median", "kernel_size": 3,
+    }
+
+    missing = generate_image_policy(profile, ImagePolicyConfig(
+        noise_assessment="caller assessment", denoising_method="median",
+    ))
+    assert trace_for(missing, "denoising").configuration_missing == ["denoising_parameters.kernel_size"]
+    for params in ({"kernel_size": 2}, {"kernel_size": 3, "sigma": 1}):
+        with pytest.raises(ValueError):
+            generate_image_policy(profile, ImagePolicyConfig(
+                noise_assessment="caller assessment", denoising_method="median",
+                denoising_parameters=params,
+            ))
+
+
+@pytest.mark.parametrize(("method", "parameters"), [
+    ("gaussian", {"kernel_size": [3, 3], "sigma": 1.0}),
+    ("median", {"kernel_size": 3}),
+])
+def test_complete_policy_denoising_recommendations_are_executable_when_approved(method, parameters):
+    pixels = np.indices((12, 12)).sum(axis=0).astype(np.uint8) * 10
+    loaded = make_load_result(pixels)
+    policy = generate_image_policy(profile_image(loaded), ImagePolicyConfig(
+        noise_assessment="caller assessment", denoising_method=method,
+        denoising_parameters=parameters,
+    ))
+    recommendation = by_operation(policy)["denoising"]
+    result = preprocess_image(loaded, policy, [recommendation.recommendation_id])
+    assert result.operation_counts["executed"] == 1
+    assert result.transformation_history[0].parameters["method"] == method
+    np.testing.assert_array_equal(loaded.image, pixels)
+
+
+def test_decision_trace_explains_missing_settings_and_nonmatching_evidence():
+    gray = make_profile(np.tile(np.arange(256, dtype=np.uint8), (8, 1)))
+    result = generate_image_policy(gray)
+    traces = {item.operation: item for item in result.decision_trace}
+    assert traces["clahe"].status == "rule_not_applicable"
+    assert traces["clahe"].evidence_missing == []
+    assert "quality.low_contrast_candidate=False" in traces["clahe"].evidence_present
+    assert traces["intensity_normalization"].status == "caller_configuration_missing"
+    assert traces["resizing"].configuration_missing == ["resize_target_size"]
+    assert traces["grayscale_conversion"].status == "rule_not_applicable"
+    assert traces["denoising"].configuration_missing == [
+        "denoising_method", "denoising_parameters.kernel_size", "noise_assessment",
+    ]
+
+    low = make_profile(np.tile(np.arange(100, 111, dtype=np.uint8), (12, 1)))
+    low_result = generate_image_policy(low)
+    assert trace_for(low_result, "clahe").status == "recommendation_generated"
+    assert trace_for(low_result, "clahe").recommendation_id == "image:clahe"
+
+    incomplete = make_profile(np.tile(np.arange(100, 111, dtype=np.uint8), (12, 1)))
+    incomplete.detected_characteristics = [
+        finding for finding in incomplete.detected_characteristics
+        if finding.finding_id != "low_contrast_candidate"
+    ]
+    assert trace_for(generate_image_policy(incomplete), "clahe").status == "evidence_insufficient"
+
+    assert {item.operation for item in result.decision_trace} == {
+        "clahe", "intensity_normalization", "denoising", "resizing", "grayscale_conversion",
+    }
+
+
+def test_rgb_requirement_trace_and_pending_approval_counts_are_structured():
+    rgb = make_profile(np.full((8, 8, 3), 120, dtype=np.uint8))
+    gray = make_profile(np.full((8, 8), 120, dtype=np.uint8))
+    assert trace_for(generate_image_policy(rgb), "grayscale_conversion").status == "caller_configuration_missing"
+    rgb_result = generate_image_policy(rgb, ImagePolicyConfig(require_grayscale=True))
+    assert trace_for(rgb_result, "grayscale_conversion").status == "recommendation_generated"
+    assert rgb_result.recommendation_counts["pending_approval"] == len(rgb_result.recommendations)
+    assert rgb_result.recommendation_counts["approved"] == 0
+    assert rgb_result.recommendation_counts["executed"] == 0
+    assert all(item.approval_status == "pending" for item in rgb_result.recommendations)
+    assert trace_for(generate_image_policy(gray, ImagePolicyConfig(require_grayscale=True)),
+                     "grayscale_conversion").status == "rule_not_applicable"
 
 
 def test_all_recommendations_are_pending_and_never_reported_as_executed():

@@ -14,6 +14,8 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from backend.denoising_validation import validate_denoising_parameters
+
 from backend.data_loader.image_loader import ImageLoadResult
 from backend.policy_engine.image_policy import ImagePolicyRecommendation, ImagePolicyResult
 
@@ -204,26 +206,11 @@ def _normalize(image: np.ndarray, params: dict[str, Any]) -> tuple[np.ndarray, d
 
 def _denoise(image: np.ndarray, params: dict[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
     method = params.get("method")
-    if method not in {"gaussian", "median"}:
-        raise ValueError("denoising method must be 'gaussian' or 'median'")
-    if "kernel_size" not in params:
-        raise ValueError("denoising kernel_size is required")
+    validate_denoising_parameters(method, {key: value for key, value in params.items() if key != "method"})
     kernel = params["kernel_size"]
-    if method == "median":
-        if isinstance(kernel, bool) or not isinstance(kernel, int) or kernel < 3 or kernel % 2 == 0:
-            raise ValueError("median kernel_size must be an odd integer of at least 3")
-        if "sigma" in params:
-            raise ValueError("sigma is only valid for Gaussian denoising")
-    else:
-        if isinstance(kernel, int) and not isinstance(kernel, bool):
-            kernel = (kernel, kernel)
-        if not isinstance(kernel, (list, tuple)) or len(kernel) != 2 or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 or v % 2 == 0 for v in kernel):
-            raise ValueError("Gaussian kernel_size must be an odd positive integer or pair")
-        if "sigma" not in params:
-            raise ValueError("Gaussian denoising requires an explicit sigma parameter")
-        sigma = params["sigma"]
-        if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or not math.isfinite(float(sigma)) or sigma < 0:
-            raise ValueError("Gaussian sigma must be a finite non-negative number")
+    if method == "gaussian" and isinstance(kernel, int):
+        kernel = (kernel, kernel)
+    sigma = params.get("sigma", 0.0)
     if image.ndim == 3 and image.shape[2] == 2:
         channels = image[..., :1]
         alpha = image[..., 1:2]

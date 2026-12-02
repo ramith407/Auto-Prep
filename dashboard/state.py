@@ -40,6 +40,15 @@ _IMAGE_DATA_KEYS = (
     "image_state_policy_config",
     "image_state_effective_policy",
     "image_state_policy_generation",
+    "image_state_task_requirements_signature",
+    "image_state_task_policy",
+    "image_state_task_policy_signature",
+    "image_state_task_approval_signature",
+    "image_state_task_effective_policy",
+    "image_state_task_preprocessing_result",
+    "image_state_task_impact_result",
+    "image_state_task_processing_duration_seconds",
+    "image_state_task_post_profile",
 )
 
 
@@ -159,6 +168,11 @@ def sync_image_profile_signature(
         "image_state_approval_signature", "image_state_effective_policy",
         "image_state_preprocessing_result", "image_state_impact_result",
         "image_state_processing_duration_seconds",
+        "image_state_task_requirements_signature", "image_state_task_policy",
+        "image_state_task_policy_signature", "image_state_task_approval_signature",
+        "image_state_task_effective_policy", "image_state_task_preprocessing_result",
+        "image_state_task_impact_result", "image_state_task_processing_duration_seconds",
+        "image_state_task_post_profile",
     ):
         session_state.pop(key, None)
     _clear_image_widget_state(session_state, include_controls=False)
@@ -173,7 +187,10 @@ def sync_image_policy_signature(
     if session_state.get("image_state_policy_signature") == signature:
         return False
     _clear_image_outputs(session_state)
-    _clear_image_widget_state(session_state, include_controls=False)
+    # Legacy preference changes should not clear task-aware approval widgets.
+    for key in list(session_state):
+        if str(key).startswith("image_decision_") and not str(key).startswith("image_decision_task_"):
+            session_state.pop(key, None)
     session_state["image_state_policy_signature"] = signature
     return True
 
